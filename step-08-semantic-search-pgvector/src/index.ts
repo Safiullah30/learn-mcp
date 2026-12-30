@@ -4,6 +4,15 @@ import { Pool } from "pg";
 import { z } from "zod";
 import { createAuth } from "./auth.ts";
 import { createOrder, getSalesSummary, listOrders } from "./db/orders.ts";
+import {
+	createDeterministicEmbedder,
+	DEFAULT_SIMILARITY_THRESHOLD,
+	findProductsByMeaning,
+	searchPolicyPassages,
+	splitRulesIntoPassages,
+	type PolicyPassage,
+	type ProductMatch,
+} from "./retrieval/vector.ts";
 
 interface AuthContext { userId: string; orgId: string; role: string; }
 interface EnvWithSecret extends Env { BETTER_AUTH_SECRET?: string; DATABASE_URL?: string; }
@@ -49,84 +58,166 @@ export default {
       }
       pool = new Pool({ connectionString, max: 1 });
       const authCtx: AuthContext = { userId: session.user.id, orgId: `personal-${session.user.id}`, role: "admin" };
+      const server = new McpServer({
+        name: "learn-mcp-step-08",
+        version: "0.8.0",
+      });
+      const embedder = createDeterministicEmbedder();
       const tenantId = getTenantId(request, authCtx);
-      const server = new McpServer({ name: "learn-mcp-step-06", version: "0.6.0" });
 
       server.registerTool(
-        "list_orders",
+        "search_sales_policy",
         {
-          title: "List Orders",
-          description: "Cursor-paginated orders scoped to the active tenant via RLS.",
-          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+          description: "Semantic policy search with cite-or-abstain threshold logic.",
           inputSchema: {
-            from: z.string().optional(),
-            to: z.string().optional(),
-            customerId: z.string().optional(),
-            productId: z.string().optional(),
-            cursor: z.string().optional(),
-            limit: z.number().int().min(1).max(100).optional(),
+            query: z.string().min(1),
+            threshold: z.number().min(0).max(1).optional(),
           },
         },
-        async (filters) => {
-          const client = await pool!.connect();
-          try {
-            const data = await listOrders(client, tenantId, filters);
-            return { content: [{ type: "text", text: JSON.stringify({ tenantId, ...data }, null, 2) }] };
-          } finally {
-            client.release();
-          }
-        }
-      );
-
-      server.registerTool(
-        "get_sales_summary",
-        {
-          title: "Get Sales Summary",
-          description: "Read-only aggregated sales summary by month, product, or customer for the active tenant.",
-          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-          inputSchema: {
-            groupBy: z.enum(["month", "product", "customer"]),
-            from: z.string().optional(),
-            to: z.string().optional(),
-          },
-        },
-        async ({ groupBy, from, to }) => {
-          const client = await pool!.connect();
-          try {
-            const data = await getSalesSummary(client, tenantId, groupBy, from, to);
-            return { content: [{ type: "text", text: JSON.stringify({ tenantId, ...data }, null, 2) }] };
-          } finally {
-            client.release();
-          }
-        }
-      );
-
-      server.registerTool(
-        "create_order",
-        {
-          title: "Create Order",
-          description: "Transactional order creation with server-side product price snapshotting.",
-          annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-          inputSchema: {
-            customerId: z.string().min(1),
-            items: z.array(z.object({ productId: z.string().min(1), quantity: z.number().int().positive() })).min(1),
-          },
-        },
-        async (input) => {
-          const client = await pool!.connect();
-          try {
-            const result = await createOrder(client, tenantId, input);
-            if (!result.ok) {
-              return { content: [{ type: "text", text: JSON.stringify({ error: result.message, code: result.code }) }], isError: true };
+        async ({ query, threshold }) => {
+          const passages: PolicyPassage[] = [];
+          if (pool) {
+            try {
+              const res = await pool.query(
+                "SELECT id, org_id, document, line, text, embedding FROM policy_passages WHERE org_id = $1",
+                [tenantId]
+              );
+              for (const row of res.rows as Array<{
+                id: string;
+                org_id: string;
+                document: string;
+                line: number;
+                text: string;
+                embedding: number[] | string;
+              }>) {
+                const embedding = Array.isArray(row.embedding)
+                  ? row.embedding
+                  : (JSON.parse(row.embedding) as number[]);
+                passages.push({
+                    document: row.document,
+                    line: row.line,
+                    text: row.text,
+                    similarity: 0,
+                  });
+              }
+            } catch {
+              // Fall back to empty corpus if query fails
             }
-            return { content: [{ type: "text", text: JSON.stringify({ tenantId, ...result }, null, 2) }] };
-          } finally {
-            client.release();
           }
+          const queryEmbedding = (await embedder.embed([query]))[0] ?? [];
+          const result = await searchPolicyPassages(
+            { orgId: tenantId, tenantId } as never,
+            queryEmbedding as never,
+            passages as never,
+            { threshold: threshold ?? DEFAULT_SIMILARITY_THRESHOLD } as never
+          );
+          return {
+            content: [{ type: "text", text: JSON.stringify(result) }],
+          };
         }
       );
 
-      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      server.registerTool(
+        "find_products",
+        {
+          description: "Semantic product lookup by meaning.",
+          inputSchema: {
+            query: z.string().min(1),
+            limit: z.number().int().min(1).max(20).optional(),
+          },
+        },
+        async ({ query, limit }) => {
+          const products: Array<{ id: string; name: string; description: string; embedding?: number[] }> = [];
+          let tableMissing = false;
+          if (pool) {
+            try {
+              const res = await pool.query(
+                "SELECT id, name, description, description_embedding FROM products WHERE org_id = $1",
+                [tenantId]
+              );
+              for (const row of res.rows as Array<{
+                id: string;
+                name: string;
+                description: string;
+                description_embedding?: number[] | string | null;
+              }>) {
+                const emb = row.description_embedding
+                  ? Array.isArray(row.description_embedding)
+                    ? row.description_embedding
+                    : (JSON.parse(row.description_embedding) as number[])
+                  : undefined;
+                products.push({ id: row.id, name: row.name, description: row.description, embedding: emb });
+              }
+            } catch (err: unknown) {
+              const code = (err as { code?: string })?.code;
+              if (code === "42P01") tableMissing = true;
+            }
+          }
+          const productQueryEmbedding = (await embedder.embed([query]))[0] ?? [];
+          const matches: ProductMatch[] = findProductsByMeaning(
+            { orgId: tenantId, tenantId } as never,
+            productQueryEmbedding as never,
+            products as never,
+            { limit: limit ?? 5 } as never
+          );
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ tenantId, tableMissing, matches }),
+              },
+            ],
+          };
+        }
+      );
+
+      server.registerTool(
+        "add_policy_document",
+        {
+          description: "Ingest and embed a tenant-scoped policy document into pgvector.",
+          inputSchema: {
+            documentId: z.string().min(1),
+            title: z.string().min(1),
+            content: z.string().min(1),
+          },
+        },
+        async ({ documentId, title, content }) => {
+          const chunks = splitRulesIntoPassages(documentId, content);
+          const embedded = await Promise.all(
+            chunks.map(async (chunk, idx) => ({
+              id: `${documentId}-p${idx + 1}`,
+              document: chunk.document,
+              line: chunk.line,
+              text: chunk.text,
+              embedding: (await embedder.embed([chunk.text]))[0] ?? [],
+            }))
+          );
+
+          if (pool) {
+            await pool.query(
+              "INSERT INTO policy_documents (id, org_id, title) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, updated_at = NOW()",
+              [documentId, tenantId, title]
+            );
+            for (const p of embedded) {
+              await pool.query(
+                "INSERT INTO policy_passages (id, org_id, document, line, text, embedding) VALUES ($1, $2, $3, $4, $5, $6::vector) ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text, embedding = EXCLUDED.embedding",
+                [p.id, tenantId, p.document, p.line, p.text, JSON.stringify(p.embedding)]
+              );
+            }
+          }
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ documentId, orgId: tenantId, passagesIndexed: embedded.length }),
+              },
+            ],
+          };
+        }
+      );
+
+      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       await server.connect(transport);
       return await transport.handleRequest(request);
     } catch (e) {
