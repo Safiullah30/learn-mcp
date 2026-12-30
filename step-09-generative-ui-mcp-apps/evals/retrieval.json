@@ -1,0 +1,77 @@
+{
+  "threshold": 0.25,
+  "questions": [
+    {
+      "id": "org-a-1",
+      "orgId": "org-shared-a",
+      "query": "maximum discount limit",
+      "expected": "discounts.md:2"
+    },
+    {
+      "id": "org-a-2",
+      "orgId": "org-shared-a",
+      "query": "return window for damaged goods",
+      "expected": "returns.md:1"
+    },
+    {
+      "id": "org-a-3",
+      "orgId": "org-shared-a",
+      "query": "net 30 credit approval",
+      "expected": "credit.md:1"
+    },
+    {
+      "id": "org-a-4",
+      "orgId": "org-shared-a",
+      "query": "restocking fee rules",
+      "expected": "returns.md:3"
+    },
+    {
+      "id": "org-a-5",
+      "orgId": "org-shared-a",
+      "query": "bulk order discount tier",
+      "expected": "discounts.md:1"
+    },
+    {
+      "id": "org-a-6",
+      "orgId": "org-shared-a",
+      "query": "mars colony shipping policy",
+      "expected": "abstain"
+    },
+    {
+      "id": "org-b-1",
+      "orgId": "org-ent-b",
+      "query": "enterprise discount ceiling",
+      "expected": "discounts.md:2"
+    },
+    {
+      "id": "org-b-2",
+      "orgId": "org-ent-b",
+      "query": "cold chain return policy",
+      "expected": "returns.md:1"
+    },
+    {
+      "id": "org-b-3",
+      "orgId": "org-ent-b",
+      "query": "credit limit terms",
+      "expected": "credit.md:1"
+    },
+    {
+      "id": "org-b-4",
+      "orgId": "org-ent-b",
+      "query": "late payment grace period",
+      "expected": "credit.md:2"
+    },
+    {
+      "id": "org-b-5",
+      "orgId": "org-ent-b",
+      "query": "defective batch replacement",
+      "expected": "returns.md:2"
+    },
+    {
+      "id": "org-b-6",
+      "orgId": "org-ent-b",
+      "query": "employee lunch menu",
+      "expected": "abstain"
+    }
+  ]
+}
