@@ -63,7 +63,12 @@ export default {
         name: "learn-mcp-step-08",
         version: "0.8.0",
       });
-      registerStockroomUiAndTools(server);
+      registerStockroomUiAndTools(server, async (tenantId) => {
+        if (!pool) return undefined;
+        const client = await pool.connect();
+        await client.query("SELECT set_config('app.current_tenant', $1, true)", [tenantId]);
+        return client as never;
+      });
       const embedder = createDeterministicEmbedder();
       const tenantId = getTenantId(request, authCtx);
 
@@ -232,7 +237,10 @@ export default {
 
 
       
-export function registerStockroomUiAndTools(mcpServer: unknown): void {
+export function registerStockroomUiAndTools(
+  mcpServer: unknown,
+  getTenantClient?: (tenantId: string) => Promise<{ release?: () => void; query: (sql: string, params?: unknown[]) => Promise<{ rows: unknown[] }> } | undefined>
+): void {
 
       const registerStockroomUi = (
         uri: string,
@@ -311,13 +319,20 @@ export function registerStockroomUiAndTools(mcpServer: unknown): void {
           if (!tenantId) {
             return { isError: true, content: [{ type: "text", text: "Missing organization context." }] };
           }
-          const orders = [
-            { id: "ORD-101", customer: "Stockroom North", status: "fulfilled", total: 1240.0 },
-            { id: "ORD-102", customer: "Shankar Supply", status: "open", total: 680.5 },
-          ];
+          const dbClient = getTenantClient ? await getTenantClient(tenantId) : undefined;
+          const result = dbClient
+            ? await listOrders(dbClient as never, tenantId, {
+                limit: typeof args?.limit === "number" ? args.limit : 25,
+              })
+            : { items: [], nextCursor: null, hasMore: false };
           return {
-            content: [{ type: "text", text: `Found ${orders.length} orders for ${tenantId}.` }],
-            structuredContent: { orgId: tenantId, orders, nextCursor: null },
+            content: [{ type: "text", text: `Found ${result.items.length} orders for ${tenantId}.` }],
+            structuredContent: {
+              orgId: tenantId,
+              orders: result.items,
+              nextCursor: result.nextCursor,
+              hasMore: result.hasMore,
+            },
           };
         }
       );
@@ -336,11 +351,12 @@ export function registerStockroomUiAndTools(mcpServer: unknown): void {
           if (!tenantId) {
             return { isError: true, content: [{ type: "text", text: "Missing organization context." }] };
           }
-          const buckets = [
-            { label: "Week 1", amount: 2450 },
-            { label: "Week 2", amount: 3180 },
-            { label: "Week 3", amount: 2890 },
-          ];
+          const dbClient = getTenantClient ? await getTenantClient(tenantId) : undefined;
+          const buckets = dbClient
+            ? await getSalesSummary(dbClient as never, tenantId, {
+                groupBy: args?.groupBy === "day" || args?.groupBy === "month" ? args.groupBy : "week",
+              } as never)
+            : [];
           return {
             content: [{ type: "text", text: `Sales summary ready for ${tenantId} (3 buckets).` }],
             structuredContent: { orgId: tenantId, currency: "USD", buckets },
